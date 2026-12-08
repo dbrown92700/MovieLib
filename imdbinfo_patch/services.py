@@ -18,12 +18,12 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-import random
 import re
+import sys
+import warnings
 from pathlib import Path
 from typing import Optional, Dict, Union, List, Tuple, Any
 from functools import lru_cache
-from time import time
 import logging
 import niquests
 import json
@@ -31,6 +31,20 @@ from lxml import html
 from enum import Enum
 from .locale import _retrieve_url_lang, _get_country_code_from_lang_locale
 from .exceptions import HTTPError, WAFError, GraphQLError, ParseError
+from .graphql_queries import (
+    MOVIE_QUERY,
+    AWARDS_QUERY,
+    NAME_QUERY,
+    SEASON_EPISODES_QUERY,
+    ALL_EPISODES_QUERY,
+)
+from .graphql_adapter import (
+    graphql_title_to_next_data,
+    graphql_awards_to_next_data,
+    graphql_name_to_next_data,
+    graphql_season_episodes_to_next_data,
+    graphql_all_episodes_to_next_data,
+)
 
 from .models import (
     SearchResult,
@@ -39,6 +53,9 @@ from .models import (
     PersonDetail,
     AkasData,
     MediaGallery,
+    Quote,
+    Award, CreditRole, MAIN_ROLES,
+    ParentalGuideList,
 )
 from .parsers import (
     parse_json_movie,
@@ -52,8 +69,13 @@ from .parsers import (
     parse_json_filmography,
     parse_json_parental_guide,
     parse_json_media_gallery,
+    parse_json_quotes,
+    parse_json_awards,
 )
+from curl_cffi import requests as curl_requests
 from imdbinfo_aws.aws import AwsSolver
+
+IMPERSONATE = "chrome"
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +134,43 @@ def _delete_waf_cookie_file() -> None:
 
 
 class TitleType(Enum):
-    """
-    Defines the valid 'ttype' filters for title searches on IMDb.
-    The values correspond to the URL parameter used in search queries.
+    """Enum for filtering titles by type in search queries.
+
+    This enum defines the valid title type filters for IMDb searches.
+    Each member corresponds to a specific title category on IMDb.
+
+    Attributes
+    ----------
+    Movies : str
+        Movies (ft / MOVIE). Includes theatrical and made-for-TV movies.
+    Series : str
+        TV series (tv / TV). Includes serialized television programs.
+    Episodes : str
+        TV episodes (ep / TV_EPISODE). Individual episodes within a series.
+    Shorts : str
+        Short films (sh / MOVIE). Works under 40 minutes.
+    TvMovie : str
+        TV movies (tvm / TV). Films made for television.
+    Video : str
+        Video releases (v / ALL). Direct-to-video and streaming releases.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import search_title, TitleType
+    >>> # Search for movies only
+    >>> results = search_title("The Matrix", title_type=TitleType.Movies)
+    ```
+
+    Search for multiple types:
+
+    ```python
+    >>> results = search_title(
+    ...     "Game of Thrones",
+    ...     title_type=(TitleType.Series, TitleType.Episodes)
+    ... )
+    ```
     """
 
     Movies = "ft"  # MOVIE
@@ -139,6 +195,49 @@ TitleFilter = Union[TitleType, Tuple[TitleType, ...]]
 
 
 def normalize_imdb_id(imdb_id: str, locale: Optional[str] = None):
+    """Normalize IMDb IDs to a standard 7-digit numeric format.
+
+    Accepts both prefixed (e.g., ``"tt0133093"``) and unprefixed (e.g., ``"0133093"``)
+    IMDb IDs and returns a normalized numeric ID and language code.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb ID with or without prefix. E.g. ``"tt0133093"``, ``"0133093"``, ``"nm0000206"``.
+        The function strips all non-digit characters and formats the result as a 7-digit ID.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    tuple
+        A tuple of (imdb_id_numeric, language_code) where:
+        - ``imdb_id_numeric`` is the 7-digit numeric ID (e.g., ``"0133093"``)
+        - ``language_code`` is the URL language parameter (e.g., ``""``, ``"it"``, ``"fr"``).
+          Empty string for English (default).
+
+    Examples
+    --------
+
+    ```python
+    >>> normalize_imdb_id("tt0133093")
+    ('0133093', '')
+
+    >>> normalize_imdb_id("0133093")
+    ('0133093', '')
+
+    >>> normalize_imdb_id("tt0133093", locale="it")
+    ('0133093', 'it')
+    ```
+    """
+    if locale is not None:
+        stacklevel = 3 if sys._getframe(1).f_globals.get("__name__") == __name__ else 2
+        warnings.warn(
+            "Passing 'locale' as a parameter is deprecated and will be removed in a future release; use set_locale() instead.",
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
     imdb_id = str(imdb_id)
     num = int(re.sub(r"\D", "", imdb_id))
     lang = _retrieve_url_lang(locale)
@@ -146,7 +245,7 @@ def normalize_imdb_id(imdb_id: str, locale: Optional[str] = None):
     return imdb_id, lang
 
 
-def get_cookies(text, user_agent, force=False):
+def get_cookies(text, user_agent):
     logger.debug("Starting WAF challenge solver...")
     try:
         solver = AwsSolver(user_agent=user_agent, domain="www.imdb.com")
@@ -160,7 +259,12 @@ def get_cookies(text, user_agent, force=False):
         raise
 
 
+@lru_cache(maxsize=1024)
 def request_json_url(url: str) -> Any:
+    """Fetch and parse __NEXT_DATA__ JSON from an IMDb URL.
+
+    Results are cached with :func:`functools.lru_cache` (maxsize=1024).
+    """
     resp = request_handler(url)
     if resp.status_code != 200:
         logger.error("Error fetching %s: %s", url, resp.status_code)
@@ -210,9 +314,19 @@ HEADERS = {
 }
 
 
+def _http_get(url: str, cookies: Optional[Dict] = None) -> Any:
+    # The WAF token is bound to the TLS fingerprint it was issued for, so any
+    # request carrying it must use the same impersonated Chrome client.
+    if cookies:
+        return curl_requests.get(
+            url, headers=HEADERS, cookies=cookies, impersonate=IMPERSONATE
+        )
+    return niquests.get(url, headers=HEADERS)
+
+
 def request_handler(url: str) -> Any:
     waf_cookies = _load_waf_cookies()
-    resp = niquests.get(url, headers=HEADERS, cookies=waf_cookies)
+    resp = _http_get(url, waf_cookies)
     if resp.status_code == 200:
         return resp
     # Non-200: invalidate cached cookies and request fresh ones
@@ -226,7 +340,7 @@ def request_handler(url: str) -> Any:
         waf_cookies = get_cookies(resp.text, USER_AGENT)
         _save_waf_cookies(waf_cookies)
         logger.debug("WAF cookies refreshed — retrying %s", url)
-        resp = niquests.get(url, headers=HEADERS, cookies=waf_cookies)
+        resp = _http_get(url, waf_cookies)
         if resp.status_code != 200:
             logger.warning(
                 "Request still non-200 (%s) after WAF cookie refresh for %s — "
@@ -245,8 +359,11 @@ def request_handler(url: str) -> Any:
 
 
 def request_graphql_url(headers, search_term, payload, url) -> Any:
-    # David Brown - IMDb's GraphQL endpoint returns HTTP 403 without a browser Referer.
-    headers = {"Referer": "https://www.imdb.com/", **headers}
+    headers = {
+        "Referer": "https://www.imdb.com/",
+        "x-imdb-client-name": "imdb-web-next",
+        **headers,
+    }
     resp = niquests.post(url, headers=headers, json=payload)
     if resp.status_code != 200:
         logger.error("GraphQL request failed: %s", resp.status_code)
@@ -269,18 +386,55 @@ def request_graphql_url(headers, search_term, payload, url) -> Any:
     return data
 
 
-@lru_cache(maxsize=128)
 def get_movie(imdb_id: str, locale: Optional[str] = None) -> Optional[MovieDetail]:
-    """Fetch movie details from IMDb using the provided IMDb ID as string,
-    preserve the 'tt' prefix or not, it will be stripped in the function.
+    """Fetch detailed information for a movie, TV series, or episode.
+
+    Retrieves comprehensive title details including cast, crew, ratings, plot,
+    runtime, release dates, and other metadata from IMDb's GraphQL API.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt0133093"`` or ``"0133093"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    MovieDetail
+        A structured response containing title, plot, cast, ratings, runtime, release dates,
+        and all available metadata. Check :attr:`~imdbinfo.models.MovieDetail.is_series` or
+        :attr:`~imdbinfo.models.MovieDetail.is_episode` to determine the title kind.
+
+    Raises
+    ------
+    GraphQLError
+        If the GraphQL endpoint returns a non-200 status or GraphQL errors.
+    ParseError
+        If the title is missing from the GraphQL response.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_movie
+    >>> movie = get_movie("tt0133093")
+    >>> print(movie.title)
+    The Matrix
+    >>> print(movie.rating)
+    8.7
+    ```
+
+    Fetch a TV series and check its kind:
+
+    ```python
+    >>> series = get_movie("tt1520211")
+    >>> if series.is_series():
+    ...     print(f"Seasons: {series.info_series.display_seasons}")
+    ```
     """
-    imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    url = f"https://www.imdb.com/{lang}/title/tt{imdb_id}/reference"
-    logger.info("Fetching movie %s", imdb_id)
-    raw_json = request_json_url(url)
-    movie = parse_json_movie(raw_json)
-    logger.debug("Fetched url %s", url)
-    return movie
+    return _get_movie_graphql(imdb_id, locale)
 
 
 #Added get_top250 function to services - David Brown
@@ -297,6 +451,142 @@ def get_top250():
     return top250_dict
 
 
+
+@lru_cache(maxsize=128)
+def _get_movie_graphql(
+    imdb_id: str, locale: Optional[str] = None
+) -> Optional[MovieDetail]:
+    """Fetch title details through IMDb's GraphQL API instead of scraping HTML.
+
+    Returns the same structure as :func:`get_movie` (``MovieDetail``,
+    ``TvSeriesDetail`` or ``TvEpisodeDetail``). GraphQL needs no WAF token.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix.
+    locale : str, optional
+        Language locale code. Defaults to the global locale.
+
+    Raises
+    ------
+    GraphQLError
+        If the GraphQL request fails or returns errors.
+    ParseError
+        If the title is missing from the response.
+    """
+    imdb_id, _ = normalize_imdb_id(imdb_id, locale)
+    country = _get_country_code_from_lang_locale(locale)
+    headers = {"Content-Type": "application/json", "x-imdb-user-country": country}
+    payload = {"query": MOVIE_QUERY, "variables": {"id": f"tt{imdb_id}"}}
+    logger.info("Fetching movie %s from GraphQL API", imdb_id)
+    data = request_graphql_url(headers, f"tt{imdb_id}", payload, GRAPHQL_URL)
+    title = (data.get("data") or {}).get("title")
+    if not title:
+        raise ParseError(f"Title tt{imdb_id} not found in GraphQL response", url=GRAPHQL_URL)
+    return parse_json_movie(graphql_title_to_next_data(title))
+
+
+def _paginate_title_graphql(
+    headers: Dict[str, str],
+    query: str,
+    title_id: str,
+    base_variables: Dict[str, Any],
+    extract_connection,
+    max_pages: int = 20,
+) -> Tuple[dict, List[dict]]:
+    """Fetch all paginated edges for a GraphQL ``title`` connection."""
+    edges: List[dict] = []
+    first_title: Optional[dict] = None
+    after: Optional[str] = None
+
+    for _ in range(max_pages):
+        variables = dict(base_variables)
+        if after is not None:
+            variables["after"] = after
+        data = request_graphql_url(
+            headers, title_id, {"query": query, "variables": variables}, GRAPHQL_URL
+        )
+        title = (data.get("data") or {}).get("title")
+        if not title:
+            raise ParseError(
+                f"Title {title_id} not found in GraphQL response", url=GRAPHQL_URL
+            )
+        if first_title is None:
+            first_title = title
+        conn = extract_connection(title) or {}
+        edges.extend(conn.get("edges") or [])
+        page_info = conn.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            break
+        next_cursor = page_info.get("endCursor")
+        if not next_cursor or next_cursor == after:
+            break
+        after = next_cursor
+
+    return first_title or {}, edges
+
+
+def get_awards(imdb_id: str, locale: Optional[str] = None) -> List[Award]:
+    """Fetch awards and nominations for a title.
+
+    Retrieves all award nominations and wins for a movie, TV series, or episode,
+    including BAFTA, Golden Globe, Oscars, and other major award ceremonies.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt0133093"`` or ``"0133093"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    List[Award]
+        List of :class:`~imdbinfo.models.Award` objects, each containing award name,
+        nominations, and winners. Empty list if no awards are available.
+
+    Raises
+    ------
+    GraphQLError
+        If the GraphQL endpoint returns a non-200 status or GraphQL errors.
+    ParseError
+        If the title is missing from the GraphQL response.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_awards
+    >>> awards = get_awards("tt0111161")  # The Shawshank Redemption
+    >>> for award in awards:
+    ...     print(f"{award.name}: {len(award.nominations)} nominations")
+    ```
+    """
+    return _get_awards_graphql(imdb_id, locale)
+
+
+@lru_cache(maxsize=128)
+def _get_awards_graphql(imdb_id: str, locale: Optional[str] = None) -> List[Award]:
+    """Fetch title awards through IMDb's GraphQL API instead of scraping HTML."""
+    imdb_id, _ = normalize_imdb_id(imdb_id, locale)
+    country = _get_country_code_from_lang_locale(locale)
+    headers = {"Content-Type": "application/json", "x-imdb-user-country": country}
+    title_id = f"tt{imdb_id}"
+    logger.info("Fetching awards for movie %s from GraphQL API", imdb_id)
+    _, edges = _paginate_title_graphql(
+        headers=headers,
+        query=AWARDS_QUERY,
+        title_id=title_id,
+        base_variables={"id": title_id},
+        extract_connection=lambda t: t.get("awardNominations"),
+    )
+    awards = parse_json_awards(graphql_awards_to_next_data(edges))
+    logger.debug("Fetched awards for movie %s", imdb_id)
+    return awards
+
+
 @lru_cache(maxsize=128)
 def search_title(
     search_term: str,
@@ -305,6 +595,71 @@ def search_title(
     locale: Optional[str] = None,
     title_type: Optional[TitleFilter] = None,
 ) -> Optional[SearchResult]:
+    """Search for movies, TV series, episodes, and people on IMDb.
+
+    Queries IMDb's GraphQL API to find titles and people matching the search term.
+    Supports filtering by year, exact match, and title type.
+
+    Parameters
+    ----------
+    search_term : str
+        The search query. E.g. ``"The Matrix"``, ``"Tom Cruise"``.
+    year : int, optional
+        Filter results to titles released in a specific year.
+    exact_match : bool, default False
+        If True, match titles exactly by name. If False, allow partial/fuzzy matches.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+    title_type : TitleType or tuple of TitleType, optional
+        Filter by title kind. E.g. ``TitleType.Movies``, ``TitleType.TVSeries``,
+        or ``(TitleType.Movies, TitleType.TVSeries)`` for multiple types.
+        See :class:`~imdbinfo.services.TitleType` for available filters.
+
+    Returns
+    -------
+    SearchResult
+        A :class:`~imdbinfo.models.SearchResult` containing two lists:
+        ``titles`` (matching titles) and ``names`` (matching people).
+
+    Raises
+    ------
+    GraphQLError
+        If the GraphQL API returns an error or non-200 status.
+
+    Notes
+    -----
+    Results are cached with :func:`functools.lru_cache` (maxsize=128).
+    The API returns up to 50 results per query.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import search_title, TitleType
+    >>> results = search_title("The Matrix", year=1999)
+    >>> for title in results.titles:
+    ...     print(f"{title.imdbId}: {title.title} ({title.year})")
+    ```
+
+    Search for movies only with exact match:
+
+    ```python
+    >>> movies = search_title(
+    ...     "The Matrix",
+    ...     year=1999,
+    ...     exact_match=True,
+    ...     title_type=TitleType.Movies,
+    ... )
+    >>> print(f"Found {len(movies.titles)} result(s)")
+    ```
+    """
+    if locale is not None:
+        warnings.warn(
+            "Passing 'locale' as a parameter is deprecated and will be removed in a future release; use set_locale() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     lang = _retrieve_url_lang(locale)
     country_code = _get_country_code_from_lang_locale(lang)
 
@@ -409,85 +764,332 @@ query {
     return result
 
 
-@lru_cache(maxsize=128)
 def get_name(person_id: str, locale: Optional[str] = None) -> Optional[PersonDetail]:
-    """Fetch person details from IMDb using the provided IMDb ID.
-    Preserve the 'nm' prefix or not, it will be stripped in the function.
+    """Fetch detailed information for a person (actor, director, writer, etc.).
+
+    Retrieves comprehensive person details including biography, filmography,
+    awards, birth/death dates, and career information.
+
+    Parameters
+    ----------
+    person_id : str
+        IMDb person ID, with or without the ``nm`` prefix. E.g. ``"nm0000206"`` or ``"0000206"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    PersonDetail
+        A structured response containing person name, birth/death dates, biography,
+        primary profession, known for titles, and other biographical data.
+
+    Raises
+    ------
+    GraphQLError
+        If the GraphQL endpoint returns a non-200 status or GraphQL errors.
+    ParseError
+        If the person is missing from the GraphQL response.
+
+    Notes
+    -----
+    For full filmography, use :func:`get_filmography` separately.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_name
+    >>> person = get_name("nm0000206")  # Keanu Reeves
+    >>> print(person.name)
+    Keanu Reeves
+    >>> print(person.primary_profession)
+    actor
+    ```
     """
-    person_id, lang = normalize_imdb_id(person_id, locale)
-    url = f"https://www.imdb.com/{lang}/name/nm{person_id}/"
-    t0 = time()
-    logger.info("Fetching person %s", person_id)
-    raw_json = request_json_url(url)
-    t1 = time()
-    logger.debug("Fetched person %s in %.2f seconds", person_id, t1 - t0)
-    t0 = time()
-    person = parse_json_person_detail(raw_json)
-    t1 = time()
-    logger.debug("Parsed person %s in %.2f seconds", person_id, t1 - t0)
-    return person
+    return _get_name_graphql(person_id, locale)
 
 
 @lru_cache(maxsize=128)
+def _get_name_graphql(
+    person_id: str, locale: Optional[str] = None
+) -> Optional[PersonDetail]:
+    """Fetch person details through IMDb's GraphQL API instead of scraping HTML."""
+    person_id, _ = normalize_imdb_id(person_id, locale)
+    country = _get_country_code_from_lang_locale(locale)
+    headers = {"Content-Type": "application/json", "x-imdb-user-country": country}
+    nm_id = f"nm{person_id}"
+    payload = {"query": NAME_QUERY, "variables": {"id": nm_id}}
+    logger.info("Fetching person %s from GraphQL API", person_id)
+    data = request_graphql_url(headers, nm_id, payload, GRAPHQL_URL)
+    name = (data.get("data") or {}).get("name")
+    if not name:
+        raise ParseError(
+            f"Person {nm_id} not found in GraphQL response", url=GRAPHQL_URL
+        )
+    return parse_json_person_detail(graphql_name_to_next_data(name))
+
+
 def get_season_episodes(
     imdb_id: str, season=1, locale: Optional[str] = None
 ) -> SeasonEpisodesList:
-    """Fetch episodes for a movie or series using the provided IMDb ID."""
-    imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    url = f"https://www.imdb.com/{lang}/title/tt{imdb_id}/episodes/?season={season}"
-    logger.info("Fetching episodes for movie %s", imdb_id)
-    raw_json = request_json_url(url)
-    episodes = parse_json_season_episodes(raw_json)
+    """Fetch all episodes for a specific season of a TV series.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt1520211"`` or ``"1520211"``.
+    season : int, default 1
+        Season number to retrieve. E.g. 1 for season 1, 2 for season 2, etc.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    SeasonEpisodesList
+        A :class:`~imdbinfo.models.SeasonEpisodesList` containing list of
+        :class:`~imdbinfo.models.SeasonEpisode` objects with episode details.
+
+    Raises
+    ------
+    GraphQLError
+        If the GraphQL endpoint returns a non-200 status or GraphQL errors.
+    ParseError
+        If the title is missing from the GraphQL response.
+
+    Notes
+    -----
+    To get all episodes at once, use :func:`get_all_episodes`.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_season_episodes
+    >>> episodes = get_season_episodes("tt1520211", season=1)
+    >>> for ep in episodes.episodes:
+    ...     print(f"S01E{ep.episode:02d}: {ep.title}")
+    ```
+    """
+    return _get_season_episodes_graphql(imdb_id, season, locale)
+
+
+@lru_cache(maxsize=128)
+def _get_season_episodes_graphql(
+    imdb_id: str, season=1, locale: Optional[str] = None
+) -> SeasonEpisodesList:
+    """Fetch season episodes through IMDb's GraphQL API instead of scraping HTML."""
+    imdb_id, _ = normalize_imdb_id(imdb_id, locale)
+    country = _get_country_code_from_lang_locale(locale)
+    headers = {"Content-Type": "application/json", "x-imdb-user-country": country}
+    title_id = f"tt{imdb_id}"
+    logger.info("Fetching episodes for movie %s season %s from GraphQL API", imdb_id, season)
+    first_title, edges = _paginate_title_graphql(
+        headers=headers,
+        query=SEASON_EPISODES_QUERY,
+        title_id=title_id,
+        base_variables={"id": title_id, "season": str(season)},
+        extract_connection=lambda t: (t.get("episodes") or {}).get("episodes"),
+    )
+    episodes = parse_json_season_episodes(
+        graphql_season_episodes_to_next_data(first_title, season, edges)
+    )
     logger.debug("Fetched %d episodes for movie %s", len(episodes.episodes), imdb_id)
     return episodes
 
 
-@lru_cache(maxsize=128)
 def get_all_episodes(imdb_id: str, locale: Optional[str] = None):
-    series_id, lang = normalize_imdb_id(imdb_id, locale)
-    url = f"https://www.imdb.com/{lang}/search/title/?count=250&series=tt{series_id}&sort=release_date,asc"
-    logger.info("Fetching bulk episodes for series %s", imdb_id)
-    raw_json = request_json_url(url)
-    episodes = parse_json_bulked_episodes(raw_json)
+    """Fetch all episodes for a TV series (across all seasons).
+
+    Retrieves the complete episode list for a series in chronological order.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt1520211"`` or ``"1520211"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    list
+        List of :class:`~imdbinfo.models.BulkedEpisode` objects, each containing
+        episode title, number, rating, and other metadata.
+
+    Raises
+    ------
+    GraphQLError
+        If the GraphQL endpoint returns a non-200 status or GraphQL errors.
+    ParseError
+        If the title is missing from the GraphQL response.
+
+    Notes
+    -----
+    For a single season, use :func:`get_season_episodes` instead.
+    This function may be slower for long-running series.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_all_episodes
+    >>> all_eps = get_all_episodes("tt0944947")  # Game of Thrones
+    >>> print(f"Total episodes: {len(all_eps)}")
+    ```
+    """
+    return _get_all_episodes_graphql(imdb_id, locale)
+
+
+@lru_cache(maxsize=128)
+def _get_all_episodes_graphql(imdb_id: str, locale: Optional[str] = None):
+    """Fetch all series episodes through IMDb's GraphQL API instead of scraping HTML."""
+    series_id, _ = normalize_imdb_id(imdb_id, locale)
+    country = _get_country_code_from_lang_locale(locale)
+    headers = {"Content-Type": "application/json", "x-imdb-user-country": country}
+    title_id = f"tt{series_id}"
+    logger.info("Fetching bulk episodes for series %s from GraphQL API", imdb_id)
+    _, edges = _paginate_title_graphql(
+        headers=headers,
+        query=ALL_EPISODES_QUERY,
+        title_id=title_id,
+        base_variables={"id": title_id},
+        extract_connection=lambda t: (t.get("episodes") or {}).get("episodes"),
+    )
+    episodes = parse_json_bulked_episodes(graphql_all_episodes_to_next_data(edges))
     logger.debug("Fetched %d episodes for series %s", len(episodes), imdb_id)
     return episodes
 
 
-@lru_cache(maxsize=128)
 def get_episodes(
     imdb_id: str, season=1, locale: Optional[str] = None
 ) -> SeasonEpisodesList:
-    """wrap until deprecation : use get_season_episodes instead for seasons
-    or get_all_episodes for all episodes
+    """Deprecated: Use :func:`get_season_episodes` or :func:`get_all_episodes` instead.
+
+    This function is kept for backward compatibility and forwards calls to
+    :func:`get_season_episodes`.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix.
+    season : int, default 1
+        Season number to retrieve.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting.
+
+    Returns
+    -------
+    SeasonEpisodesList
+        List of episodes for the specified season.
+
+    Warnings
+    --------
+    This function is deprecated. Use :func:`get_season_episodes` for a single
+    season or :func:`get_all_episodes` for all episodes instead.
     """
-    logger.warning(
-        "get_episodes is deprecating, use get_season_episodes or get_all_episodes instead."
+    warnings.warn(
+        "get_episodes is deprecated; use get_season_episodes or get_all_episodes.",
+        DeprecationWarning,
+        stacklevel=2,
     )
     return get_season_episodes(imdb_id, season, locale)
 
 
-def get_akas(imdb_id: str, locale: Optional[str] = None) -> Union[AkasData, list]:
+def get_akas(imdb_id: str, locale: Optional[str] = None) -> Optional[AkasData]:
+    """Fetch alternative titles (AKAs) for a title in different regions and languages.
+
+    Retrieves all known alternative titles and regional releases for a title,
+    along with country and language codes.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt0133093"`` or ``"0133093"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    AkasData, optional
+        A :class:`~imdbinfo.models.AkasData` object or None if no AKAs are found.
+
+    Raises
+    ------
+    HTTPError
+        If IMDb returns a non-200 HTTP status.
+    WAFError
+        If AWS WAF blocks the request (HTTP 202). Retry later or use a different IP/proxy.
+    ParseError
+        If the HTML response lacks the ``__NEXT_DATA__`` JSON script tag.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_akas
+    >>> akas = get_akas("tt0133093")  # The Matrix
+    >>> for aka in akas:
+    ...     print(f"{aka.title} ({aka.country_code})")
+    ```
+    """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
     raw_json = _get_extended_title_info(imdb_id, lang)
     if not raw_json:
         logger.warning("No AKAs found for title %s", imdb_id)
-        return []
+        return None
     akas = parse_json_akas(raw_json)
     logger.debug("Fetched %d AKAs for title %s", len(akas), imdb_id)
     return akas
 
 
 def get_all_interests(imdb_id: str, locale: Optional[str] = None):
-    """
-        Fetch all 'interests' for a title using the provided IMDb ID.
+    """Fetch all interest tags and thematic topics for a title.
 
-    In the context of IMDb data, 'interests' are thematic tags, topics, or metadata associated with a title,
-    such as genres, themes, or other descriptors that go beyond the standard genre classification.
-    These interests are extracted from the extended title information returned by IMDb's GraphQL API.
+    In the context of IMDb data, 'interests' are thematic tags, topics, or metadata
+    associated with a title, such as genres, themes, or other descriptors beyond
+    the standard genre classification. These are extracted from IMDb's GraphQL API.
 
-    Note: This function makes an additional request to IMDb's GraphQL endpoint, which may be slower and
-    more resource-intensive than standard API calls. Use this function only if you require interests
-    beyond what is available in movie.genres, as it can impact performance.
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt0133093"`` or ``"0133093"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    list
+        List of interest tag strings. Empty list if no interests are found.
+
+    Raises
+    ------
+    HTTPError
+        If IMDb returns a non-200 HTTP status.
+    WAFError
+        If AWS WAF blocks the request (HTTP 202). Retry later or use a different IP/proxy.
+    GraphQLError
+        If the GraphQL endpoint returns an error.
+
+    Notes
+    -----
+    This function makes an additional request to IMDb's GraphQL endpoint, which
+    may be slower and more resource-intensive than standard API calls. Use this
+    function only if you require interests beyond what is available in
+    :attr:`~imdbinfo.models.MovieDetail.genres`.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_all_interests
+    >>> interests = get_all_interests("tt0133093")  # The Matrix
+    >>> print(interests[:5])
+    ['cyberpunk', 'hacker', 'action', ...]
+    ```
     """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
     raw_json = _get_extended_title_info(imdb_id, lang)
@@ -506,6 +1108,43 @@ def get_all_interests(imdb_id: str, locale: Optional[str] = None):
 
 
 def get_trivia(imdb_id: str, locale: Optional[str] = None) -> List[Dict]:
+    """Fetch trivia facts for a title.
+
+    Retrieves interesting behind-the-scenes facts, production trivia, and
+    user-contributed trivia about a movie or TV series.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt0133093"`` or ``"0133093"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    List[Dict]
+        List of trivia dictionaries containing trivia text and interest scores.
+        Empty list if no trivia is found.
+
+    Raises
+    ------
+    HTTPError
+        If IMDb returns a non-200 HTTP status.
+    WAFError
+        If AWS WAF blocks the request (HTTP 202). Retry later or use a different IP/proxy.
+    GraphQLError
+        If the GraphQL endpoint returns an error.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_trivia
+    >>> trivia = get_trivia("tt0111161")  # The Shawshank Redemption
+    >>> print(f"Found {len(trivia)} trivia facts")
+    ```
+    """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
     raw_json = _get_extended_title_info(imdb_id, lang)
     if not raw_json:
@@ -517,6 +1156,44 @@ def get_trivia(imdb_id: str, locale: Optional[str] = None) -> List[Dict]:
 
 
 def get_reviews(imdb_id: str, locale: Optional[str] = None) -> List[Dict]:
+    """Fetch user reviews for a title.
+
+    Retrieves top user reviews and comments about a movie or TV series,
+    including reviewer names, ratings, and spoiler flags.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt0133093"`` or ``"0133093"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    List[Dict]
+        List of review dictionaries containing reviewer name, rating, text, and
+        spoiler flag. Empty list if no reviews are found.
+
+    Raises
+    ------
+    HTTPError
+        If IMDb returns a non-200 HTTP status.
+    WAFError
+        If AWS WAF blocks the request (HTTP 202). Retry later or use a different IP/proxy.
+    GraphQLError
+        If the GraphQL endpoint returns an error.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_reviews
+    >>> reviews = get_reviews("tt0111161")
+    >>> for review in reviews:
+    ...     print(f"By {review['author']}: {review['summary']}")
+    ```
+    """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
     raw_json = _get_extended_title_info(imdb_id, lang)
     if not raw_json:
@@ -527,23 +1204,164 @@ def get_reviews(imdb_id: str, locale: Optional[str] = None) -> List[Dict]:
     return reviews_list
 
 
-def get_parental_guide(imdb_id: str, locale: Optional[str] = None) -> Dict:
+def get_parental_guide(
+    imdb_id: str, locale: Optional[str] = None
+) -> Optional[ParentalGuideList]:
+    """Fetch parental guide information for a title.
+
+    Retrieves content warnings for violence, profanity, sex, drugs, and other
+    categories to help parents assess title suitability.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt0133093"`` or ``"0133093"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    ParentalGuideList, optional
+        A :class:`~imdbinfo.models.ParentalGuideList` object or None if no parental guide is found.
+
+    Raises
+    ------
+    HTTPError
+        If IMDb returns a non-200 HTTP status.
+    WAFError
+        If AWS WAF blocks the request (HTTP 202). Retry later or use a different IP/proxy.
+    GraphQLError
+        If the GraphQL endpoint returns an error.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_parental_guide
+    >>> guide = get_parental_guide("tt0137523")  # Fight Club
+    >>> if guide:
+    ...     for category in guide.categories:
+    ...         print(f"{category.text}: {category.severity}")
+    ```
+    """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
     raw_json = _get_extended_title_info(imdb_id, lang)
     if not raw_json:
         logger.warning("No parental guide found for title %s", imdb_id)
-        return {}
+        return None
     parental_guide = parse_json_parental_guide(raw_json)
     logger.debug("Fetched parental guide for title %s", imdb_id)
     return parental_guide
 
 
-def get_filmography(imdb_id, locale: Optional[str] = None) -> dict:
-    """
-    Fetch full filmography for a person using the provided IMDb ID.
+def get_quotes(imdb_id: str, locale: Optional[str] = None) -> List[Quote]:
+    """Fetch character quotes and dialogue from a title.
+
+    Returns a list of memorable movie or TV quotes, including speaker attribution,
+    dialogue lines, and community interest scores.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt0133093"`` or ``"0133093"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    List[Quote]
+        List of :class:`~imdbinfo.models.Quote` objects, each containing dialogue lines,
+        speaker attribution, and interest scores. Empty list if no quotes are found.
+
+    Raises
+    ------
+    HTTPError
+        If IMDb returns a non-200 HTTP status.
+    WAFError
+        If AWS WAF blocks the request (HTTP 202). Retry later or use a different IP/proxy.
+    GraphQLError
+        If the GraphQL endpoint returns an error.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_quotes
+    >>> quotes = get_quotes("tt0133093")  # The Matrix
+    >>> for quote in quotes:
+    ...     print(f"{quote.characters[0].character}: {quote.lines[0].text}")
+    ```
     """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    raw_json = _get_extended_name_info(imdb_id, lang)
+    raw_json = _get_extended_title_info(imdb_id, lang)
+    if not raw_json:
+        logger.warning("No quotes found for title %s", imdb_id)
+        return []
+    parsed_quotes = parse_json_quotes(raw_json)
+    logger.debug("Fetched %d quotes for title %s", len(parsed_quotes), imdb_id)
+    return parsed_quotes
+
+
+def get_filmography(
+    imdb_id, locale: Optional[str] = None,
+    roles: Optional[List[CreditRole]] = None,
+) -> dict[str, list]:
+    """Fetch complete filmography for a person.
+
+    Retrieves all known credits for an actor, director, writer, composer, or other
+    professional, organized by job category.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb person ID, with or without the ``nm`` prefix. E.g. ``"nm0000206"`` or ``"0000206"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+    roles : list of CreditRole, optional
+        Roles to filter by (e.g., ``[CreditRole.ACTOR, CreditRole.DIRECTOR]``).
+        None or an empty list selects the main roles. Invalid entries are
+        ignored with a warning; if none remain, no request is made.
+
+    Returns
+    -------
+    dict
+        Dictionary with filmography organized by category (actor, director, writer, etc.),
+        containing all known credits. Empty dict if no filmography is found.
+
+    Raises
+    ------
+    HTTPError
+        If IMDb returns a non-200 HTTP status.
+    WAFError
+        If AWS WAF blocks the request (HTTP 202). Retry later or use a different IP/proxy.
+    GraphQLError
+        If the GraphQL endpoint returns an error.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import CreditRole, get_filmography
+    >>> filmography = get_filmography("nm0000206", roles=[CreditRole.ACTOR])  # Keanu Reeves
+    >>> print(f"Acting credits: {len(filmography.get('actor', []))}")
+    ```
+    """
+    imdb_id, lang = normalize_imdb_id(imdb_id, locale)
+    role_values = None
+    if roles:
+        valid_roles = []
+        for role in roles:
+            if isinstance(role, CreditRole):
+                valid_roles.append(role.value)
+            else:
+                logger.warning("not valid role: %s", role)
+        if not valid_roles:
+            return {}
+        role_values = tuple(valid_roles)
+    raw_json = _get_extended_name_info(imdb_id, lang, role_values)
     if not raw_json:
         logger.warning("No full_credit found for name %s", imdb_id)
         return {}
@@ -707,6 +1525,25 @@ def _get_extended_title_info(imdb_id, locale=None) -> dict:
                     }
                   }
                 }
+                    quotes(first: 100) {
+              edges {
+                node {
+                  id
+                  lines {
+                    characters {
+                      character
+                    name { id }
+                    }
+                    text
+                    stageDirection
+                  }
+                  interestScore {
+                    usersInterested
+                    usersVoted
+                  }
+                }
+              }
+            }
           }
         }
         """
@@ -718,18 +1555,22 @@ def _get_extended_title_info(imdb_id, locale=None) -> dict:
     raw_json = data.get("data", {}).get("title", {})
     return raw_json
 
-
-def _get_extended_name_info(person_id, locale=None) -> dict:
+@lru_cache(maxsize=128)
+def _get_extended_name_info(
+    person_id,
+    locale=None,
+    roles: Optional[List[CreditRole]] = None,
+) -> dict:
     """
     Fetch extended person info using IMDb's GraphQL API.
     """
     person_id = "nm" + person_id
     country = _get_country_code_from_lang_locale(locale)
-
-    query = (
-        """
+    if roles is None:
+        roles = tuple(role for role in MAIN_ROLES)
+    query_template = """
             query {
-              name(id: "%s") {
+              name(id: "__NAME_ID__") {
                 nameText {
                   text
                 }
@@ -737,48 +1578,7 @@ def _get_extended_name_info(person_id, locale=None) -> dict:
                 credits(first: 250
                 filter: {
             categories: [
-              "production_designer"
-              "casting_department"
-              "director"
-              "composer"
-              "casting_director"
-              "executive"
-              "art_director"
-              "actress"
-              "costume_designer"
-              "writer"
-              "camera_department"
-              "art_department"
-              "publicist"
-              "cinematographer"
-              "location_management"
-              "soundtrack"
-              "sound_department"
-              "talent_agent"
-              "set_decorator"
-              "animation_department"
-              "make_up_department"
-              "costume_department"
-              "script_department"
-              "producer"
-              "stunts"
-              "editor"
-              "stunt_coordinator"
-              "special_effects"
-              "assistant_director"
-              "editorial_department"
-              "music_department"
-              "transportation_department"
-              "actor"
-              "visual_effects"
-              "production_manager"
-              "production_designer"
-              "casting_department"
-              "director"
-              "composer"
-              "archive_sound"
-              "casting_director"
-              "art_director"
+             __ROLES_LIST__
             ]
           }
                 )
@@ -810,6 +1610,7 @@ def _get_extended_name_info(person_id, locale=None) -> dict:
                         releaseYear {
                           year
                         }
+                        runtime {seconds}
                       }
                     }
                   }
@@ -823,7 +1624,10 @@ def _get_extended_name_info(person_id, locale=None) -> dict:
             }
 
         """
-        % person_id
+    query = (
+        query_template
+        .replace("__NAME_ID__", person_id)
+        .replace("__ROLES_LIST__", ", ".join(json.dumps(role) for role in roles))
     )
     url = GRAPHQL_URL
     headers = {
@@ -842,11 +1646,65 @@ def get_media_gallery(
     imdb_id: str,
     locale: Optional[str] = None,
 ) -> Optional[MediaGallery]:
+    """Fetch media gallery (images and videos) for a title.
+
+    Retrieves all available images, promotional photos, and behind-the-scenes
+    media for a movie or TV series.
+
+    Parameters
+    ----------
+    imdb_id : str
+        IMDb title ID, with or without the ``tt`` prefix. E.g. ``"tt0133093"`` or ``"0133093"``.
+    locale : str, optional
+        Language locale code. Defaults to global locale setting (see :func:`set_locale`).
+        Supported: ``"en"``, ``"it"``, ``"fr"``, ``"es"``, ``"de"``, ``"pt"``, ``"hi"``, ``"fr-ca"``, ``"es-es"``.
+
+    Returns
+    -------
+    MediaGallery or list
+        A :class:`~imdbinfo.models.MediaGallery` object containing images with URLs,
+        captions, and metadata. Empty list if no media is found.
+
+    Raises
+    ------
+    HTTPError
+        If IMDb returns a non-200 HTTP status.
+    WAFError
+        If AWS WAF blocks the request (HTTP 202). Retry later or use a different IP/proxy.
+    GraphQLError
+        If the GraphQL endpoint returns an error.
+
+    Examples
+    --------
+
+    ```python
+    >>> from imdbinfo import get_media_gallery
+    >>> media = get_media_gallery("tt0111161")  # The Shawshank Redemption
+    >>> print(f"Found {len(media or [])} media items")
+    ```
+    """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
     raw_json = _get_extended_title_info(imdb_id, lang)
     if not raw_json:
         logger.warning("No media_gallery found for title %s", imdb_id)
-        return []
+        return None
     media_gallery = parse_json_media_gallery(raw_json)
-    logger.debug("Fetched %d media_gallery for title %s", len(media_gallery or[]), imdb_id)
+    logger.debug(
+        "Fetched %d media_gallery for title %s", len(media_gallery or []), imdb_id
+    )
     return media_gallery
+
+
+def clear_all_caches() -> None:
+    """Clear all LRU caches in services."""
+    if hasattr(request_json_url, "cache_clear"):
+        request_json_url.cache_clear()
+    search_title.cache_clear()
+    _get_movie_graphql.cache_clear()
+    _get_awards_graphql.cache_clear()
+    _get_name_graphql.cache_clear()
+    _get_season_episodes_graphql.cache_clear()
+    _get_all_episodes_graphql.cache_clear()
+    get_media_gallery.cache_clear()
+    _get_extended_title_info.cache_clear()
+    _get_extended_name_info.cache_clear()

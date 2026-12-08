@@ -1,7 +1,7 @@
 mysql-connector-python>=8.3.0
 # cinemagoer>=2023.5.1
 # Deprecated
-imdbinfo==0.9.9
+imdbinfo==0.16.1
 requests>=2.27.1
 Flask>=3.0.3
 MarkupSafe>=2.1.5
