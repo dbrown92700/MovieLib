@@ -4,7 +4,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 movie_suffixes = ['.mkv', '.mp4', '.avi', 'm4v']
-imdb_detail = ['title', 'year', 'rating', 'plot', 'genres', 'cover_url', 'duration']
+imdb_detail = ['title', 'year', 'rating', 'plot', 'genres', 'cover_url', 'duration', 'top250']
 
 
 class Movie:
@@ -57,8 +57,11 @@ class Movie:
                 self.imdb_data[x] = getattr(movie_detail, x)
             except KeyError:
                 self.imdb_data[x] = ''
-        top = get_top250()
-        try:
-            self.imdb_data['top250'] = top[self.imdb_id]['rank']
-        except KeyError:
-            self.imdb_data['top250'] = 999
+
+        # get_top250 is broken...Added top250 to imdb_detail
+        # top = get_top250()
+        # try:
+        #     self.imdb_data['top250'] = top[self.imdb_id]['rank']
+        # except KeyError:
+        #     self.imdb_data['top250'] = 999
+

@@ -339,6 +339,7 @@ def request_handler(url: str) -> Any:
     try:
         waf_cookies = get_cookies(resp.text, USER_AGENT)
         _save_waf_cookies(waf_cookies)
+        print('here')
         logger.debug("WAF cookies refreshed — retrying %s", url)
         resp = _http_get(url, waf_cookies)
         if resp.status_code != 200:
@@ -481,6 +482,9 @@ def _get_movie_graphql(
     payload = {"query": MOVIE_QUERY, "variables": {"id": f"tt{imdb_id}"}}
     logger.info("Fetching movie %s from GraphQL API", imdb_id)
     data = request_graphql_url(headers, f"tt{imdb_id}", payload, GRAPHQL_URL)
+    ################### TROUBLESHOOTING DATA STRUCTURE
+    # with open('data.txt', 'w') as f:
+    #     f.write(json.dumps(data))
     title = (data.get("data") or {}).get("title")
     if not title:
         raise ParseError(f"Title tt{imdb_id} not found in GraphQL response", url=GRAPHQL_URL)
