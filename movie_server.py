@@ -285,7 +285,7 @@ def change_genres():
     return redirect(session['url'])
 
 
-@app.route('/changd_title', methods=['POST'])
+@app.route('/change_title', methods=['POST'])
 def change_title():
 
     db = database()
