@@ -349,7 +349,7 @@ def parse_json_movie(raw_json) -> Optional[MovieDetail]:
     )
     data["top250"] = pjmespatch(
         "props.pageProps.mainColumnData.ratingsSummary.topRanking.rank", raw_json
-    ) or 999
+    ) or None
     data["votes"] = pjmespatch(
         "props.pageProps.mainColumnData.ratingsSummary.voteCount", raw_json
     )
