@@ -203,6 +203,10 @@ def edit_entry():
             f'<input type="hidden" id="dir" name="dir" value="{movie_data["directoryId"]}">\n'
             f'<input type="text" name="new_id" value="{imdb_id}"></td>'
             f'</form></tr>\n'
+            f'<tr><form action="/change_name?imdb_id={imdb_id}">'
+            f'  <tc><input type="submit" value="Change Title"></td>'
+            f'  <td><input type="text" name="new_name" value="{movie_data["title"]}</td>'
+            f'</form></tr>'
             f'<tr><form action="/delete?imdb_id={imdb_id}">\n'
             f'<td><input type="submit" value="Delete Entry"></td>'
             f'<td><input type="hidden"id="imdb_id" name="imdb_id" value="{imdb_id}"></td>\n'
@@ -279,6 +283,16 @@ def change_genres():
 
     return redirect(session['url'])
 
+
+@app.route('/changd_title', methods=['POST'])
+def change_title():
+
+    db = database()
+    imdb_id = request.form.get('imdb_id')
+    title = request.form.get('title')
+    db.update_movie(imdb_id, 'title', title)
+
+    return redirect(session['url'])
 
 @app.route('/change_series', methods=['POST'])
 def change_series():
