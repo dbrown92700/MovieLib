@@ -203,7 +203,7 @@ def edit_entry():
             f'<input type="hidden" id="dir" name="dir" value="{movie_data["directoryId"]}">\n'
             f'<input type="text" name="new_id" value="{imdb_id}"></td>'
             f'</form></tr>\n'
-            f'<tr><form action="/change_name?imdb_id={imdb_id}">'
+            f'<tr><form action="/change_title?imdb_id={imdb_id}">'
             f'  <td><input type="submit" value="Change Title"></td>'
             f'  <td><input type="text" name="new_name" value="{movie_data["title"]}"></td>'
             f'</form></tr>'
