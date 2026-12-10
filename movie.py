@@ -57,7 +57,7 @@ class Movie:
                 self.imdb_data[x] = getattr(movie_detail, x)
                 print(getattr(movie_detail, x), type(getattr(movie_detail, x)))
                 if x == 'top250' and (getattr(movie_detail, x) or 300) > 250:
-                    x['top250'] = 999
+                    self.imdb_data['top250'] = 999
             except KeyError:
                 self.imdb_data[x] = ''
 
